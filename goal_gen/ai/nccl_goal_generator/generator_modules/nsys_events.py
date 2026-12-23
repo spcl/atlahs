@@ -1428,17 +1428,16 @@ def get_nsys_events(dir_path):
                             continue
 
                         if last_update[gpuId] == 'Coll':
-                            if gpuId not in last_Coll_streamId:
-                                continue
-                            nccl_events[goal_rank][gpuId][last_Coll_streamId[gpuId]][-1]['ts_kernel'] = ts_kernel
-
+                            sid = last_Coll_streamId.get(gpuId)
                         elif last_update[gpuId] == 'P2P':
-                            if gpuId not in last_P2P_streamId:
-                                continue
-                            nccl_events[goal_rank][gpuId][last_P2P_streamId[gpuId]][-1]['ts_kernel'] = ts_kernel
-                
-                    
-            
+                            sid = last_P2P_streamId.get(gpuId)
+                        else:
+                            continue
+                        if sid is not None:
+                            event = nccl_events[goal_rank][gpuId][sid][-1]
+                            event['ts_kernel_start'] = row[1]
+                            event['ts_kernel'] = ts_kernel
+
             cursor.execute('SELECT globalPid, pid FROM PROCESSES')
             globalPid_pids = cursor.fetchall()
             pid_dict = {row[0]: row[1] for row in globalPid_pids}
@@ -1447,10 +1446,26 @@ def get_nsys_events(dir_path):
             string_ids = cursor.fetchall()
             string_dict = {row[0]: row[1] for row in string_ids}
             
-            cursor.execute('SELECT start, end, streamId, globalPid, demangledName FROM CUPTI_ACTIVITY_KIND_KERNEL')
+            # Correlation IDs are process-local. Only identical-length streams
+            # can need additional evidence beyond their operation sequences.
+            launches = {}
+            lengths = [[len(events) for events in streams.values()]
+                       for streams in nccl_events[goal_rank].values()]
+            if any(len(sizes) != len(set(sizes)) for sizes in lengths):
+                tables = {r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'CUPTI_ACTIVITY_KIND_RUNTIME' in tables:
+                    launches = {(process, cid): start for process, cid, start in cursor.execute("""
+                        SELECT r.globalTid >> 24, r.correlationId, r.start
+                        FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId = s.id
+                        WHERE s.value LIKE 'cudaLaunchKernel%'
+                    """)}
+
+            columns = 'start, end, streamId, globalPid, demangledName'
+            columns += ', correlationId' if launches else ', NULL'
+            cursor.execute(f'SELECT {columns} FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start')
             cupti_kernel_events = cursor.fetchall()
             for row in cupti_kernel_events:
-                start, end, streamId, globalPid, demangled_name = row
+                start, end, streamId, globalPid, demangled_name, cid = row
                 if string_dict[demangled_name].startswith('ncclKernel') or string_dict[demangled_name].startswith('ncclDevKernel'):
                     fields = string_dict[demangled_name].replace('(', '_').replace(')', '_').split('_')
                     pid = pid_dict[globalPid]
@@ -1466,6 +1481,7 @@ def get_nsys_events(dir_path):
 
                     cupti_kernel_results[goal_rank][gpuId][streamId].append({
                         'gpu_event_type': fields[1],
+                        'ts_launch': launches.get((globalPid >> 24, cid)),
                         'ts_gpu_start': start, ## ns
                         'ts_gpu_end': end, ## ns
                     })
@@ -1532,7 +1548,7 @@ def get_nsys_events(dir_path):
                             else:
                                 etype = ev.get("event_type")
                             gs, ge = assigned.get((sid_int, int(idx)), (ev.get("ts_start", 0), ev.get("ts_start", 0)))
-                            new_cupti[sid_int].append({"gpu_event_type": etype, "ts_gpu_start": int(gs), "ts_gpu_end": int(ge)})
+                            new_cupti[sid_int].append({"logical_stream": sid_int, "gpu_event_type": etype, "ts_gpu_start": int(gs), "ts_gpu_end": int(ge)})
 
                     cupti_kernel_results[goal_rank][gpuId] = new_cupti
 

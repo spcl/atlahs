@@ -12,27 +12,60 @@ def events_list_equal(events_list_1, events_list_2):
             
     return 1
 
-def merge_nsys_events(nccl_events, cupti_kernel_results, comm_info):
-    merged_events = {}
-    for goal_rank, nccl_node_events in nccl_events.items():
-        merged_events[goal_rank] = {}
-        for gpuId, nccl_gpu_events in nccl_node_events.items():
-            merged_events[goal_rank][gpuId] = {}
-            for streamId, nccl_stream_events in nccl_gpu_events.items():
-                merged_events[goal_rank][gpuId][streamId] = nccl_stream_events
-                matched = False
-                for gpu_streamId, cupti_stream_events in cupti_kernel_results[goal_rank][gpuId].items():
-                    if events_list_equal(nccl_stream_events, cupti_stream_events):
-                        matched = True
-                        for i in range(len(nccl_stream_events)):
-                            merged_events[goal_rank][gpuId][streamId][i]['ts_gpu_start'] = cupti_stream_events[i]['ts_gpu_start']
-                            merged_events[goal_rank][gpuId][streamId][i]['ts_gpu_end'] = cupti_stream_events[i]['ts_gpu_end']
-                        
-                        print(f'goal_rank: {goal_rank}, gpuId: {gpuId}, streamId: {streamId}, gpu_streamId: {gpu_streamId}, num_events: {len(merged_events[goal_rank][gpuId][streamId])}')
-                if not matched:
-                    print(f"[ERROR] goal_rank: {goal_rank}, gpuId: {gpuId}, streamId: {streamId} has no matching cupti events")
+def _launch_matches(events, kernels):
+    # GPU execution can be delayed. Compare the CPU launch with the NVTX
+    # launch range, never with the GPU execution interval.
+    for event, kernel in zip(events, kernels):
+        start = event.get('ts_kernel_start')
+        end = event.get('ts_kernel')
+        launch = kernel.get('ts_launch')
+        if None not in (start, end, launch) and not start <= launch <= end:
+            return False
+    return True
 
-    return merged_events
+
+def _match_streams(streams, kernels, location):
+    candidates = {}
+    for sid, events in streams.items():
+        if not events:
+            continue
+        options = {kid for kid, seq in kernels.items()
+                   if events_list_equal(events, seq)
+                   and (len(streams) == 1 or 'logical_stream' not in seq[0]
+                        or seq[0]['logical_stream'] == int(sid))}
+        if len(options) > 1:
+            options = {kid for kid in options if _launch_matches(events, kernels[kid])}
+        candidates[sid] = options
+
+    # Resolve forced assignments before copying any timestamps. Never choose
+    # between indistinguishable streams based on dictionary iteration order.
+    matches = {}
+    while candidates:
+        sid = min(candidates, key=lambda key: len(candidates[key]))
+        options = candidates.pop(sid)
+        if len(options) != 1:
+            reason = 'ambiguous' if options else 'no available'
+            raise ValueError(f'{location}, streamId: {sid}: {reason} CUPTI stream '
+                             f'match (candidates: {sorted(options)})')
+        kid = next(iter(options))
+        matches[sid] = kid
+        for remaining in candidates.values():
+            remaining.discard(kid)
+    return matches
+
+
+def merge_nsys_events(nccl_events, cupti_kernel_results, comm_info):
+    for rank, gpus in nccl_events.items():
+        for gpu, streams in gpus.items():
+            kernels = cupti_kernel_results[rank][gpu]
+            location = f'goal_rank: {rank}, gpuId: {gpu}'
+            for sid, kid in _match_streams(streams, kernels, location).items():
+                for event, kernel in zip(streams[sid], kernels[kid]):
+                    event['ts_gpu_start'] = kernel['ts_gpu_start']
+                    event['ts_gpu_end'] = kernel['ts_gpu_end']
+                print(f'{location}, streamId: {sid}, gpu_streamId: {kid}, num_events: {len(streams[sid])}')
+    return nccl_events
+
 
 def check_events_pair(events):
     events_pair = {}
